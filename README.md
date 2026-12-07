@@ -1,5 +1,9 @@
 # p2p-tunnel-core
 
+[![crates.io](https://img.shields.io/crates/v/p2p-tunnel-core.svg)](https://crates.io/crates/p2p-tunnel-core)
+[![docs.rs](https://img.shields.io/docsrs/p2p-tunnel-core)](https://docs.rs/p2p-tunnel-core)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE-APACHE)
+
 NAT traversal and UDP hole-punching engine, with QUIC/KCP transport on top.
 
 **English** | [中文](#p2p-tunnel-core-中文说明)
