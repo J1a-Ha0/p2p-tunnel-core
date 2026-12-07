@@ -1,4 +1,4 @@
-//! p2p-core — NAT traversal and UDP hole-punching engine.
+//! p2p-tunnel-core — NAT traversal and UDP hole-punching engine.
 //!
 //! Five subsystems, each named after what it is responsible for:
 //! - [`probe`] — environment discovery: STUN NAT classification, host source

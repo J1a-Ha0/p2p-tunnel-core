@@ -91,7 +91,7 @@ const HELLO_SLOW_AFTER: Duration = Duration::from_secs(10);
 const RECV_BUF: usize = 64 * 1024;
 /// HKDF salt: domain-separates the KCP key schedule from any other use of the
 /// room secret.
-const KDF_SALT: &[u8] = b"p2p-core/kcp/psk/v1";
+const KDF_SALT: &[u8] = b"p2p-tunnel-core/kcp/psk/v1";
 
 /// Sealed payloads dropped because the inbound channel was full (KCP's ARQ
 /// recovers them; climbing numbers during a transfer mean the driver stalled).

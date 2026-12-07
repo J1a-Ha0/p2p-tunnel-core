@@ -10,7 +10,7 @@
 //! upstream instead of at a peer. The local cost under test — new NAT sessions
 //! through our own router — is identical either way.
 //!
-//!   cargo run -p p2p-core --release --example footprint -- <idle|old|new> [secs]
+//!   cargo run -p p2p-tunnel-core --release --example footprint -- <idle|old|new> [secs]
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,13 +22,13 @@ const BURST_IP: &str = "203.0.113.7";
 const SOCKETS: usize = 66; // 2 primary + 64 fan-out, as the pool allocates
 
 fn health(sock: &UdpSocket, server: SocketAddr) -> Option<Duration> {
-    let req = p2p_core::probe::stun::build_probe_packet();
+    let req = p2p_tunnel_core::probe::stun::build_probe_packet();
     let t0 = Instant::now();
     sock.send_to(&req, server).ok()?;
     let mut buf = [0u8; 1024];
     while t0.elapsed() < Duration::from_millis(900) {
         let Ok((n, _)) = sock.recv_from(&mut buf) else { return None };
-        if p2p_core::probe::stun::is_binding_response(&buf[..n]) {
+        if p2p_tunnel_core::probe::stun::is_binding_response(&buf[..n]) {
             return Some(t0.elapsed());
         }
     }

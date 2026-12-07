@@ -1,14 +1,14 @@
-# p2p-core
+# p2p-tunnel-core
 
 NAT traversal and UDP hole-punching engine, with QUIC/KCP transport on top.
 
-**English** | [中文](#p2p-core-中文说明)
+**English** | [中文](#p2p-tunnel-core-中文说明)
 
 ---
 
 ## What it is
 
-`p2p-core` answers two questions for peer-to-peer applications:
+`p2p-tunnel-core` answers two questions for peer-to-peer applications:
 
 1. **How do two machines behind NAT reach each other?** — STUN discovery, NAT
    classification, predictive hole punching, confirmed direct paths.
@@ -125,23 +125,23 @@ own server, MQTT, an invitation code, anything — and it does the punching.
 
 ## How to use
 
-`p2p-core` is a **parts library**: it gives you discovery, punching, path
+`p2p-tunnel-core` is a **parts library**: it gives you discovery, punching, path
 tracking, framing and tunnels; you orchestrate the punch loop, inbound
 dispatch and path health in your application (a few hundred lines — see a
 real-world implementation for reference).
 
 ```rust,no_run
-use p2p_core::punch::paths::RouteTable;
-use p2p_core::punch::{PunchJob, PunchKey};
-use p2p_core::transport::Dataplane;
-use p2p_core::auth;
+use p2p_tunnel_core::punch::paths::RouteTable;
+use p2p_tunnel_core::punch::{PunchJob, PunchKey};
+use p2p_tunnel_core::transport::Dataplane;
+use p2p_tunnel_core::auth;
 
 # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 // 1. Data plane: two primary UDP sockets, ephemeral port.
 let plane = Dataplane::new(2, 0)?;
 
 // 2. Discover our own profile (STUN + LAN + IPv6).
-let my_profile = p2p_core::profile::discover(
+let my_profile = p2p_tunnel_core::profile::discover(
     vec!["stun.cloudflare.com:3478".into()],
     &plane.pool,
     true,  // enable IPv6 direct paths
@@ -149,9 +149,9 @@ let my_profile = p2p_core::profile::discover(
 ).await;
 
 // 3. Exchange profiles through YOUR signaling channel.
-let wire = p2p_core::profile::nat_to_proto(&my_profile); // prost PeerNet
+let wire = p2p_tunnel_core::profile::nat_to_proto(&my_profile); // prost PeerNet
 // ... send `wire` to the peer; receive and decode the peer's ...
-let peer_profile = p2p_core::profile::proto_to_nat(&peer_wire);
+let peer_profile = p2p_tunnel_core::profile::proto_to_nat(&peer_wire);
 
 // 4. Punch until the path is confirmed. Drive this from a loop until
 //    `routes.has_direct_route(&peer_ip)` turns true.
@@ -161,12 +161,12 @@ let job = PunchJob::new(peer_profile).with_key(PunchKey::of_id(peer_id));
 plane.puncher.punch(probe.buffer(), job.clone()).await?;
 
 // 5. Optional: a QUIC tunnel over the confirmed path.
-let (quic, feed) = p2p_core::tunnel::QuicTunnel::new(
+let (quic, feed) = p2p_tunnel_core::tunnel::QuicTunnel::new(
     plane.pool.clone(),
     routes.clone(),
     my_id,
     tunnel_sink, // your mpsc::Sender<Bytes> for Frame(Tunnel) datagrams
-    p2p_core::tunnel::TunnelOptions::default(),
+    p2p_tunnel_core::tunnel::TunnelOptions::default(),
 )?;
 quic.spawn();
 quic.connect_now(peer_id);
@@ -179,7 +179,7 @@ if quic.send_payload(peer_id, b"hello") {
 Inbound loop (sketch):
 
 ```rust,no_run
-# use p2p_core::{Frame, Kind};
+# use p2p_tunnel_core::{Frame, Kind};
 # fn demo(mut rx: impl std::future::Future<Output = ()> ) {}
 // let mut rx = plane.pool.take_inbound();
 // while let Ok((data, path)) = rx.recv().await {
@@ -215,13 +215,13 @@ additional terms or conditions.
 
 ---
 
-# p2p-core 中文说明
+# p2p-tunnel-core 中文说明
 
 NAT 穿透与 UDP 打洞引擎，上层可选 QUIC / KCP 传输。
 
 ## 它是什么
 
-`p2p-core` 回答 P2P 应用的两个问题：
+`p2p-tunnel-core` 回答 P2P 应用的两个问题：
 
 1. **位于 NAT 后面的两台机器怎么互相到达？** —— STUN 发现、NAT 类型分类、预测式打洞、确认直连路径。
 2. **路径打通之后，字节怎么流动？** —— 20 字节的自研数据帧（可选 HMAC 认证），以及跑在打洞路径上的 QUIC / KCP 隧道。
@@ -304,20 +304,20 @@ NAT 穿透与 UDP 打洞引擎，上层可选 QUIC / KCP 传输。
 
 ## 使用方式
 
-`p2p-core` 是**零件库**：它提供发现、打洞、路径跟踪、帧封装和隧道；打洞循环、入站分发、路径健康管理由你在应用层编排（几百行，参考真实工程实现即可）。
+`p2p-tunnel-core` 是**零件库**：它提供发现、打洞、路径跟踪、帧封装和隧道；打洞循环、入站分发、路径健康管理由你在应用层编排（几百行，参考真实工程实现即可）。
 
 ```rust,no_run
-use p2p_core::punch::paths::RouteTable;
-use p2p_core::punch::{PunchJob, PunchKey};
-use p2p_core::transport::Dataplane;
-use p2p_core::auth;
+use p2p_tunnel_core::punch::paths::RouteTable;
+use p2p_tunnel_core::punch::{PunchJob, PunchKey};
+use p2p_tunnel_core::transport::Dataplane;
+use p2p_tunnel_core::auth;
 
 # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 // 1. 数据面：两个主 UDP socket，系统分配端口。
 let plane = Dataplane::new(2, 0)?;
 
 // 2. 发现自己的网络档案（STUN + LAN + IPv6）。
-let my_profile = p2p_core::profile::discover(
+let my_profile = p2p_tunnel_core::profile::discover(
     vec!["stun.cloudflare.com:3478".into()],
     &plane.pool,
     true,  // 启用 IPv6 直连
@@ -325,9 +325,9 @@ let my_profile = p2p_core::profile::discover(
 ).await;
 
 // 3. 通过你自己的信令通道交换档案。
-let wire = p2p_core::profile::nat_to_proto(&my_profile); // prost PeerNet
+let wire = p2p_tunnel_core::profile::nat_to_proto(&my_profile); // prost PeerNet
 // ……把 wire 发给对端；接收并解码对端的档案……
-let peer_profile = p2p_core::profile::proto_to_nat(&peer_wire);
+let peer_profile = p2p_tunnel_core::profile::proto_to_nat(&peer_wire);
 
 // 4. 打洞：循环驱动，直到 routes.has_direct_route(&peer_ip) 为真。
 let routes = RouteTable::new();
@@ -336,12 +336,12 @@ let job = PunchJob::new(peer_profile).with_key(PunchKey::of_id(peer_id));
 plane.puncher.punch(probe.buffer(), job.clone()).await?;
 
 // 5. 可选：在确认的路径上建 QUIC 隧道。
-let (quic, feed) = p2p_core::tunnel::QuicTunnel::new(
+let (quic, feed) = p2p_tunnel_core::tunnel::QuicTunnel::new(
     plane.pool.clone(),
     routes.clone(),
     my_id,
     tunnel_sink, // 你的 mpsc::Sender<Bytes>，接收封装好的 Frame(Tunnel)
-    p2p_core::tunnel::TunnelOptions::default(),
+    p2p_tunnel_core::tunnel::TunnelOptions::default(),
 )?;
 quic.spawn();
 quic.connect_now(peer_id);
@@ -354,7 +354,7 @@ if quic.send_payload(peer_id, b"hello") {
 入站循环示意：
 
 ```rust,no_run
-# use p2p_core::{Frame, Kind};
+# use p2p_tunnel_core::{Frame, Kind};
 // let mut rx = plane.pool.take_inbound();
 // while let Ok((data, path)) = rx.recv().await {
 //     let Ok(frame) = Frame::new(data) else { continue };

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use p2p_core::transport::Dataplane;
+use p2p_tunnel_core::transport::Dataplane;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `lan_exclude` keeps caller-declared subnets out of the advertised LAN
     // endpoints. Empty here: this example has no virtual interface of its own.
-    let profile = p2p_core::profile::discover(
+    let profile = p2p_tunnel_core::profile::discover(
         servers,
         &plane.pool,
         /* enable_ipv6 */ true,
@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("IPv6 endpoint:    {:?}", profile.ipv6_endpoint());
 
     // The wire form peers exchange through any signaling channel.
-    let wire = p2p_core::profile::nat_to_proto(&profile);
+    let wire = p2p_tunnel_core::profile::nat_to_proto(&profile);
     println!("wire profile: {wire:?}");
 
     // Keep the tasks alive briefly so any pending probe replies drain before

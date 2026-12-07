@@ -1,5 +1,5 @@
 [package]
-name = "p2p-core"
+name = "p2p-tunnel-core"
 version = "0.1.0"
 edition = "2021"
 description = "NAT traversal and UDP hole-punching engine: STUN classification, predictive punching, multi-socket transport, and QUIC/KCP tunnels over punched paths."
