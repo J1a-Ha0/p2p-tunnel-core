@@ -1,0 +1,29 @@
+syntax = "proto3";
+package net_profile;
+
+// RFC 3489 NAT classification, reduced to the two cases that change the punch
+// strategy (endpoint-independent vs destination-dependent mapping).
+enum NatKind {
+    CONE = 0;
+    SYMMETRIC = 1;
+    // Not enough evidence to classify (fewer than two distinct STUN answers).
+    // Kept distinct from CONE so the UI never presents a guess as proven.
+    UNKNOWN = 2;
+}
+
+// A single reachable UDP endpoint. IPv4 is carried as raw u32 octets.
+message Endpoint {
+    fixed32 ip = 1;
+    uint32 port = 2;
+}
+
+// A peer's discovered network profile, exchanged in the roster and punch
+// signals. Endpoints are grouped by reachability class so the receiver can pick
+// a strategy without re-deriving it.
+message PeerNet {
+    NatKind kind = 1;
+    repeated Endpoint public = 2;  // NAT-mapped public endpoints (need punching)
+    repeated Endpoint lan = 3;     // private LAN endpoints (direct on shared net)
+    bytes ipv6 = 4;                // 16-byte global-unicast IPv6, empty if none
+    uint32 ipv6_port = 5;          // port peers should target for IPv6-direct
+}
