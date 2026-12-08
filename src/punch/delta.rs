@@ -78,21 +78,31 @@ const HOLD_REFRESH: Duration = Duration::from_secs(2);
 /// time — and at 2s the walk covered only 24 ports/s exactly when the peer's
 /// real port had drifted and needed chasing (12-17 12:25→12:30: the peer's
 /// advert settled, its port sat at +1139, and five and a half minutes of
-/// mostly-cool pacing went by before the sweep reached it). 48 ports/s per
-/// stalled peer still leaves most of the 300pps shared pacer unspent.
+/// mostly-cool pacing went by before the sweep reached it). A cooled round is
+/// one second apart and still seeks [`SEEK_PER_ROUND`] candidates, so a
+/// stalled peer advances about 64 new ports per second after the near-field
+/// ring's repeats — most of the 300pps shared pacer stays unspent.
 const COOL_HOLD_GAP: Duration = Duration::from_secs(1);
 /// A cooled peer gets a fresh hot campaign this often, indefinitely.
 const CAMPAIGN_EVERY: Duration = Duration::from_secs(120);
-/// Candidate ports per round. Sized conservatively (64) to prevent
-/// overflowing consumer router conntrack tables while sustaining rapid search
-/// (the footprint measurement showed no loss at 82 pps; 96/round at the 300 ms
-/// hot cadence stays inside the shared 300 pps pacer, which is the real safety
+/// Candidate ports per round, before the per-peer fair share (see
+/// [`seek_budget`]). Sized conservatively (64) to prevent overflowing
+/// consumer router conntrack tables while sustaining rapid search (the
+/// footprint measurement showed no loss at 82 pps; 96/round at the 300 ms hot
+/// cadence stays inside the shared 300 pps pacer, which is the real safety
 /// bound — the pacer, not this constant, decides what leaves the box).
 ///
 /// Raised from 64 with [`WALK_CENTERS`]: the budget is split four ways now, so
 /// 64 would have cut each centre's sweep rate to a quarter of what the 10-17
 /// logs were running at.
 const SEEK_PER_ROUND: usize = 96;
+/// Floor for one peer's per-round seek budget when several peers search at
+/// once (see [`seek_budget`]). It MUST exceed the near-field ring's fixed cost
+/// (two centres x ±[`NEAR_RADIUS`] = 32 candidates): a smaller budget would be
+/// consumed entirely by the ring, the outward `while out.len() < n` walk would
+/// never advance, and answers at offsets beyond ±NEAR_RADIUS would be
+/// unreachable in crowded rooms. 48 leaves the ring 32 and the walk 16.
+const MIN_SEEK_PER_ROUND: usize = 48;
 /// How far the walk may reach from a seed before wrapping.
 /// Sized to 4096 so large carrier-NAT port spreads (e.g. +2940) can be reached.
 const SEEK_RADIUS: u32 = 4096;
@@ -138,6 +148,12 @@ const PERSIST_WINDOW: Duration = Duration::from_secs(20);
 /// cannot grow the table without bound. Stalest entries are dropped first.
 const PERSIST_CAP: usize = 16;
 
+/// Pending confirmed-port table cap (see [`DeltaPuncher::note_reachable_keyed`]).
+const PENDING_CAP: usize = 64;
+/// A pending confirmed port older than this is stale: the peer has surely
+/// re-mapped since. Pruned lazily on insert.
+const PENDING_TTL: Duration = Duration::from_secs(30);
+
 /// Which halves of the punch this round should play.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Phase {
@@ -156,6 +172,16 @@ struct PeerModel {
     seeds: Vec<u16>,
     /// The peer's advertised public endpoints; a change restarts the campaign.
     target: Vec<SocketAddr>,
+    /// The peer's LAN and IPv6 endpoints as last seen. A change here (interface
+    /// switch, new IPv6) is fresh evidence and bypasses the round gap, but it
+    /// does NOT rearm the port model: seeds/persist track the public side only.
+    lan_ipv6: (Vec<SocketAddr>, Option<SocketAddr>),
+    /// When this model was created. ONLY the seek-free opening window is
+    /// measured from here; the hot/cool cycle runs on `campaign_start`, which
+    /// is phase-shifted per peer (see [`phase_offset`]).
+    created: Instant,
+    /// Start of the hot/cool cycle, backdated by a deterministic per-peer
+    /// phase so a crowded room does not run every hot window at once.
     campaign_start: Instant,
     last_round: Option<Instant>,
     /// Last time the fan-out tier re-sent to the peer's exact endpoints.
@@ -176,8 +202,11 @@ struct PeerModel {
     /// maps per destination this is NOT the port the peer advertises — the
     /// 10-15 22:24:26 log reached the peer on 13803 while it advertised 28615,
     /// an offset of -14812 no walk would ever cover. Only the peer can tell us
-    /// this value, so it is held open as a target of its own.
-    confirmed: Option<u16>,
+    /// this value, so it is held open as a target of its own — the full
+    /// address is kept (not just the port) because a multi-IP peer maps per
+    /// destination, and pairing the proven port with the wrong IP would make
+    /// every round send to a dead tuple.
+    confirmed: Option<SocketAddr>,
     /// The walk's anchor: the peer's MOST PERSISTENT advertised port, not the
     /// freshest. On the 10-17 pair the peer's advert leads with its latest
     /// stall-mint (rotating every ~10-25 s) while its socket-0 mapping — the
@@ -194,7 +223,12 @@ struct PeerModel {
 }
 
 impl PeerModel {
-    fn new(now: Instant, target: Vec<SocketAddr>) -> Self {
+    fn new(
+        now: Instant,
+        target: Vec<SocketAddr>,
+        lan_ipv6: (Vec<SocketAddr>, Option<SocketAddr>),
+        key: PunchKey,
+    ) -> Self {
         let seeds = target.iter().map(|a| a.port()).filter(|p| *p != 0).collect();
         let anchor = target.iter().map(|a| a.port()).find(|p| *p != 0);
         let persist = target
@@ -206,7 +240,9 @@ impl PeerModel {
         Self {
             seeds,
             target,
-            campaign_start: now,
+            lan_ipv6,
+            created: now,
+            campaign_start: now.checked_sub(phase_offset(key)).unwrap_or(now),
             last_round: None,
             last_hold: None,
             rounds: 0,
@@ -307,7 +343,7 @@ impl PeerModel {
         // footprint measurement says seeking is free (0/25 loss at 82 pps
         // against 13/14 at the old engine's 18,923 pps), so stopping bought
         // nothing.
-        if now.saturating_duration_since(self.campaign_start) < HOLD_ONLY {
+        if now.saturating_duration_since(self.created) < HOLD_ONLY {
             return Phase::HoldOnly;
         }
         Phase::HoldAndSeek
@@ -339,19 +375,30 @@ impl PeerModel {
         target_changed || self.is_due(now)
     }
 
-    /// Fold in a port a packet actually arrived from — the best possible centre
-    /// for the next walk. A proven port always becomes the anchor: it is where
-    /// the peer demonstrably sends from, outranking any persistence heuristic.
-    fn observe_confirmed(&mut self, port: u16, now: Instant) {
+    /// Fold in the address a packet actually arrived from — the best possible
+    /// centre for the next walk. A proven address always becomes the anchor:
+    /// it is where the peer demonstrably sends from, outranking any persistence
+    /// heuristic.
+    fn observe_confirmed(&mut self, addr: SocketAddr, now: Instant) {
+        // The walk re-centres on this port via `next_seek_ports`, which parks
+        // the old centre's progress first.
+        self.seed_confirmed(addr);
+        self.reached_at = Some(now);
+    }
+
+    /// Adopt a confirmed address that was heard BEFORE this model existed (see
+    /// `DeltaPuncher::pending_confirmed`): it becomes the search centre, but it
+    /// does not count as "reached now" — the evidence predates this round, so
+    /// it must not short-circuit the first seek the way `observe_confirmed`
+    /// legitimately does for fresh traffic.
+    fn seed_confirmed(&mut self, addr: SocketAddr) {
+        let port = addr.port();
         if port == 0 {
             return;
         }
+        self.confirmed = Some(addr);
         push_seed(&mut self.seeds, port);
-        self.confirmed = Some(port);
         self.anchor = Some(port);
-        self.reached_at = Some(now);
-        // The walk re-centres on this port via `next_seek_ports`, which parks
-        // the old centre's progress first.
     }
 
     /// The next `n` candidate ports. Layout per round: seeds lead the very
@@ -516,6 +563,36 @@ fn shifted(port: u16, delta: i32) -> Option<u16> {
     (1024..=65535).contains(&v).then_some(v as u16)
 }
 
+/// Deterministic hot-window phase for one peer in `0..CAMPAIGN_EVERY`.
+///
+/// Every model used to start its hot/cool cycle at creation time, and the
+/// roster arrives in one burst, so a crowded room ran every hot phase at once
+/// (all peers fighting over one shared pacer) and then idled through every
+/// cool phase together. SplitMix64 over the stable key spreads the phases out;
+/// the same key always lands on the same offset, so behaviour stays
+/// reproducible across rounds and restarts of the model.
+fn phase_offset(key: PunchKey) -> Duration {
+    let mut x = key.bits() ^ 0x9E37_79B9_7F4A_7C15;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    Duration::from_millis(x % (CAMPAIGN_EVERY.as_millis() as u64))
+}
+
+/// Candidate ports one peer may spend per round: [`SEEK_PER_ROUND`] divided
+/// fairly across the peers that are still searching.
+///
+/// The pacer bounds the *sum* of all peers (300 pps), not each peer. With every
+/// peer asking for a full 96-port round, a round of each peer costs ~0.33 s of
+/// that shared budget, so a room with N unfound peers stretched every peer's
+/// round interval to N×0.33 s and shrank the hot-window coverage to a fraction
+/// of [`SEEK_RADIUS`] (the 10-16 log's 405 rounds / 19 min is this effect at
+/// work). Shrinking the round instead keeps each peer's *cadence* at the
+/// designed 300 ms while the engines share one fixed packet budget.
+fn seek_budget(active: usize) -> usize {
+    (SEEK_PER_ROUND / active.max(1)).max(MIN_SEEK_PER_ROUND)
+}
+
 fn push_unique(v: &mut Vec<u16>, x: u16) {
     if x != 0 && !v.contains(&x) {
         v.push(x);
@@ -570,6 +647,11 @@ impl Pacer {
 #[derive(Clone)]
 pub struct DeltaPuncher {
     models: Arc<Mutex<HashMap<PunchKey, PeerModel>>>,
+    /// Confirmed addresses heard from a peer BEFORE a model existed for it. The
+    /// peer's real source address is the best possible search centre, and the
+    /// inbound that proves it can arrive before our first round runs; parking
+    /// it here lets that first round aim correctly instead of at the advert.
+    pending_confirmed: Arc<Mutex<HashMap<PunchKey, (SocketAddr, Instant)>>>,
     udp: Arc<UdpPool>,
     pacer: Pacer,
 }
@@ -578,6 +660,7 @@ impl DeltaPuncher {
     pub fn new(udp: Arc<UdpPool>) -> Self {
         Self {
             models: Arc::new(Mutex::new(HashMap::new())),
+            pending_confirmed: Arc::new(Mutex::new(HashMap::new())),
             udp,
             pacer: Pacer::new(),
         }
@@ -594,8 +677,12 @@ impl DeltaPuncher {
         match models.get(&key) {
             None => true,
             Some(m) => {
-                // A re-advertised endpoint is fresh evidence: go now.
-                m.target != info.peer_nat_info.public_endpoints() || m.is_due(Instant::now())
+                // Fresh endpoint evidence (re-advertised public, or a new LAN/
+                // IPv6 endpoint) means go now.
+                m.target != info.peer_nat_info.public_endpoints()
+                    || m.lan_ipv6.0 != info.peer_nat_info.lan_endpoints()
+                    || m.lan_ipv6.1 != info.peer_nat_info.ipv6_endpoint()
+                    || m.is_due(Instant::now())
             }
         }
     }
@@ -618,18 +705,44 @@ impl DeltaPuncher {
         let (phase, seek, refresh_hold, confirmed, round, start) = {
             let now = Instant::now();
             let mut models = self.models.lock();
-            let m = models
-                .entry(key)
-                .or_insert_with(|| PeerModel::new(now, nat.public_endpoints().to_vec()));
-            let target_changed = m.target != nat.public_endpoints();
-            if target_changed {
+            // Peers still searching, counted before this round's entry is
+            // touched: the fair share is sized by how many campaigns compete
+            // for the one shared pacer (see `seek_budget`). A newcomer counts
+            // from its next round.
+            let active = models
+                .values()
+                .filter(|mm| mm.reached_at.is_none())
+                .count()
+                .max(1);
+            let m = models.entry(key).or_insert_with(|| {
+                PeerModel::new(
+                    now,
+                    nat.public_endpoints().to_vec(),
+                    (nat.lan_endpoints().to_vec(), nat.ipv6_endpoint()),
+                    key,
+                )
+            });
+            // Confirmed evidence heard before this model existed: adopt it as
+            // the first search centre (see `note_reachable_keyed`).
+            if let Some((addr, _)) = self.pending_confirmed.lock().remove(&key) {
+                m.seed_confirmed(addr);
+            }
+            let public_changed = m.target != nat.public_endpoints();
+            if public_changed {
                 m.rearm(nat.public_endpoints().to_vec(), now);
             }
-            // A re-advertised endpoint is fresh evidence: punch NOW, bypassing
-            // the round gap. The campaign clock and walk progress survive — a
-            // re-advert re-aims, it does not restart (see `rearm` and the
-            // flapping-advert test).
-            if !m.round_due(now, target_changed) {
+            // Fresh endpoint evidence (a re-advertised public endpoint, a new
+            // LAN address, or a new IPv6) means punch NOW, bypassing the round
+            // gap. The campaign clock and walk progress survive — a re-advert
+            // re-aims, it does not restart (see `rearm` and the flapping-advert
+            // test). LAN/IPv6 changes only refresh the stored tuple: the port
+            // model tracks the public side.
+            let lan_ipv6 = (nat.lan_endpoints().to_vec(), nat.ipv6_endpoint());
+            let endpoints_changed = public_changed || m.lan_ipv6 != lan_ipv6;
+            if endpoints_changed {
+                m.lan_ipv6 = lan_ipv6;
+            }
+            if !m.round_due(now, endpoints_changed) {
                 return Ok(());
             }
             m.last_round = Some(now);
@@ -637,7 +750,7 @@ impl DeltaPuncher {
             let phase = m.phase(now);
             let seek = match phase {
                 Phase::HoldOnly => Vec::new(),
-                Phase::HoldAndSeek => m.next_seek_ports(SEEK_PER_ROUND),
+                Phase::HoldAndSeek => m.next_seek_ports(seek_budget(active)),
             };
             let refresh_hold = phase == Phase::HoldAndSeek && m.hold_due(now);
             if refresh_hold {
@@ -659,16 +772,15 @@ impl DeltaPuncher {
             (phase, seek, refresh_hold, m.confirmed, m.rounds, now)
         };
 
-        // A proven port is a target in its own right, not just a walk centre:
-        // on a per-destination NAT the peer's advertised port and the port it
-        // actually reaches us from are two different mappings of one socket.
+        // A proven address is a target in its own right, not just a walk
+        // centre: on a per-destination NAT the peer's advertised port and the
+        // port it actually reaches us from are two different mappings. The
+        // full proven address is used as-is — pairing its port with every
+        // public IP would send to tuples that map nowhere on a multi-IP peer.
         let mut pubs = pubs;
-        if let Some(c) = confirmed {
-            for ip in nat.public_ips() {
-                let addr = SocketAddr::V4(SocketAddrV4::new(ip, c));
-                if !pubs.contains(&addr) {
-                    pubs.push(addr);
-                }
+        if let Some(addr) = confirmed {
+            if !pubs.contains(&addr) {
+                pubs.push(addr);
             }
         }
 
@@ -690,18 +802,33 @@ impl DeltaPuncher {
     /// Keyed form of [`Self::note_reachable`] for callers that pin the model to
     /// a stable peer identity (see [`PunchKey`]).
     pub fn note_reachable_keyed(&self, key: PunchKey, peer: SocketAddr, confirmed: SocketAddr) {
+        let port = confirmed.port();
+        if port == 0 {
+            return;
+        }
         let mut models = self.models.lock();
-        // Only an existing campaign learns: a stray packet must not create one.
-        let Some(m) = models.get_mut(&key) else { return };
+        // Only an existing campaign learns directly: a stray packet must not
+        // create one. Evidence heard before the campaign exists is parked and
+        // adopted by the first `punch` that creates the model — the peer's real
+        // source address is the best search centre, and dropping it would aim
+        // the first rounds at the advertised port instead.
+        let Some(m) = models.get_mut(&key) else {
+            let mut pending = self.pending_confirmed.lock();
+            pending.insert(key, (confirmed, Instant::now()));
+            if pending.len() > PENDING_CAP {
+                pending.retain(|_, (_, at)| at.elapsed() < PENDING_TTL);
+            }
+            return;
+        };
         let first = m.reached_at.is_none();
         let advertised = m.target.first().map(|a| a.port());
-        m.observe_confirmed(confirmed.port(), Instant::now());
+        m.observe_confirmed(confirmed, Instant::now());
         if first {
             log::info!(
                 "punch reached {peer} on port {} (advertised {:?}, offset {}) after {} round(s)",
-                confirmed.port(),
+                port,
                 advertised,
-                advertised.map_or(0, |a| i32::from(confirmed.port()) - i32::from(a)),
+                advertised.map_or(0, |a| i32::from(port) - i32::from(a)),
                 m.rounds
             );
         }
@@ -807,7 +934,17 @@ mod tests {
     }
 
     fn model(port: u16) -> PeerModel {
-        PeerModel::new(Instant::now(), vec![v4(port)])
+        let now = Instant::now();
+        let mut m = PeerModel::new(
+            now,
+            vec![v4(port)],
+            (Vec::new(), None),
+            PunchKey::of_id(u32::from(port)),
+        );
+        // Tests drive the hot/cool cycle explicitly: pin the phase so the
+        // deterministic per-peer stagger does not shift the schedule under them.
+        m.campaign_start = now;
+        m
     }
 
     #[test]
@@ -842,7 +979,7 @@ mod tests {
             "the near-field ring stays warm every round (see NEAR_RADIUS)"
         );
         // A confirmed port re-centres the walk (the observed +43 case).
-        m.observe_confirmed(55243, Instant::now());
+        m.observe_confirmed(v4(55243), Instant::now());
         assert_eq!(m.next_seek_ports(4)[0], 55243);
     }
 
@@ -854,7 +991,7 @@ mod tests {
     fn flapping_advert_resumes_the_walk_instead_of_restarting() {
         let now = Instant::now();
         let mut m = model(58238);
-        m.campaign_start = now - HOLD_ONLY - Duration::from_secs(5);
+        m.created = now - HOLD_ONLY - Duration::from_secs(5);
         m.rounds = 40;
         let first = m.next_seek_ports(SEEK_PER_ROUND);
         let far = m.next_seek_ports(SEEK_PER_ROUND);
@@ -922,6 +1059,8 @@ mod tests {
         let mut m = PeerModel::new(
             Instant::now(),
             centers.iter().map(|p| v4(*p)).collect(),
+            (Vec::new(), None),
+            PunchKey::of_id(1),
         );
         let mut swept: Vec<Vec<u16>> = vec![Vec::new(); centers.len()];
         for _ in 0..40 {
@@ -949,7 +1088,12 @@ mod tests {
     #[test]
     fn near_rings_cover_top_two_centres_within_budget() {
         let now = Instant::now();
-        let mut m = PeerModel::new(now, vec![v4(56000), v4(58000)]);
+        let mut m = PeerModel::new(
+            now,
+            vec![v4(56000), v4(58000)],
+            (Vec::new(), None),
+            PunchKey::of_id(1),
+        );
         m.campaign_start = now - HOLD_ONLY - Duration::from_secs(1);
         assert_eq!(m.centers().len(), 2, "2000 apart must stay two centres");
         for _ in 0..10 {
@@ -972,7 +1116,12 @@ mod tests {
     #[test]
     fn flickering_primary_keeps_persistence_and_anchor() {
         let now = Instant::now();
-        let mut m = PeerModel::new(now, vec![v4(50000)]);
+        let mut m = PeerModel::new(
+            now,
+            vec![v4(50000)],
+            (Vec::new(), None),
+            PunchKey::of_id(1),
+        );
         for _ in 0..5 {
             m.rearm(vec![v4(50000), v4(50001)], now);
         }
@@ -1003,8 +1152,12 @@ mod tests {
     fn confirmed_port_is_remembered_as_its_own_target() {
         let mut m = model(28615);
         assert_eq!(m.confirmed, None);
-        m.observe_confirmed(13803, Instant::now());
-        assert_eq!(m.confirmed, Some(13803), "the proven port must be held, not just walked");
+        m.observe_confirmed(v4(13803), Instant::now());
+        assert_eq!(
+            m.confirmed,
+            Some(v4(13803)),
+            "the proven address must be held as-is, not just walked"
+        );
         assert_eq!(m.seeds[0], 13803, "and it is the best walk centre too");
         assert!(m.seeds.contains(&28615), "the advert stays a candidate");
     }
@@ -1021,7 +1174,8 @@ mod tests {
         let now = Instant::now();
         let mut m = model(5000);
         assert_eq!(m.phase(now), Phase::HoldOnly, "cone pairs pay nothing extra");
-        m.campaign_start = now - HOLD_ONLY - Duration::from_millis(1);
+        m.created = now - HOLD_ONLY - Duration::from_millis(1);
+        m.campaign_start = now;
         assert_eq!(m.phase(now), Phase::HoldAndSeek);
         // Past the opening window the walk NEVER stops; cooling only slows the
         // pace. Stopping it cost two thirds of the search rate for nothing.
@@ -1031,6 +1185,49 @@ mod tests {
         m.campaign_start = now - CAMPAIGN_EVERY - HOLD_ONLY - Duration::from_secs(1);
         assert_eq!(m.phase(now), Phase::HoldAndSeek, "campaigns must never stop");
         assert_eq!(m.gap(now), ROUND_GAP);
+    }
+
+    /// The fair-share split: a lone peer keeps the full budget, a crowded room
+    /// shrinks each round proportionally, and the floor stops a huge room from
+    /// fragmenting rounds into uselessness.
+    #[test]
+    fn seek_budget_is_shared_fairly_across_searching_peers() {
+        assert_eq!(seek_budget(1), SEEK_PER_ROUND);
+        assert_eq!(seek_budget(2), SEEK_PER_ROUND / 2);
+        assert_eq!(seek_budget(16), MIN_SEEK_PER_ROUND, "the floor holds");
+        assert!(seek_budget(0) >= MIN_SEEK_PER_ROUND);
+        // The floor must leave room for the outward walk beyond the near-field
+        // ring, or a crowded room freezes every walk at the ring.
+        let ring_cost = 2 * NEAR_RADIUS as usize * 2 + SEED_CAP;
+        assert!(
+            MIN_SEEK_PER_ROUND > ring_cost,
+            "floor {MIN_SEEK_PER_ROUND} must exceed the near-field ring's {ring_cost}"
+        );
+    }
+
+    /// Campaign phases must be spread over the cycle: two peers created in the
+    /// same instant should not share one hot window (they would contend for the
+    /// shared pacer and then idle together).
+    #[test]
+    fn campaign_phases_are_staggered_across_peers() {
+        let a = phase_offset(PunchKey::of_id(1));
+        let b = phase_offset(PunchKey::of_id(2));
+        assert_ne!(a, b, "distinct peers need distinct hot-window phases");
+        assert!(a < CAMPAIGN_EVERY && b < CAMPAIGN_EVERY);
+        // Determinism: the same key always lands on the same phase.
+        assert_eq!(a, phase_offset(PunchKey::of_id(1)));
+    }
+
+    /// Evidence adopted before the model existed becomes the search centre
+    /// without pretending the peer was just heard from (see `seed_confirmed`).
+    #[test]
+    fn seed_confirmed_aims_the_walk_without_marking_reached() {
+        let mut m = model(5000);
+        m.seed_confirmed(v4(6200));
+        assert_eq!(m.confirmed, Some(v4(6200)));
+        assert_eq!(m.anchor, Some(6200));
+        assert!(m.reached_at.is_none(), "stale evidence must not count as fresh traffic");
+        assert_eq!(m.seeds[0], 6200);
     }
 
     #[test]

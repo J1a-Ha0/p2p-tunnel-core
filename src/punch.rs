@@ -28,6 +28,12 @@ impl PunchKey {
         Self((1u64 << 63) | u64::from(id))
     }
 
+    /// Raw key bits, for deriving deterministic per-peer schedules (the punch
+    /// engine staggers campaign phases by this).
+    pub(crate) fn bits(&self) -> u64 {
+        self.0
+    }
+
     /// Key by a peer endpoint, for callers with no stable identity available.
     pub fn of_addr(addr: SocketAddr) -> Self {
         match addr {

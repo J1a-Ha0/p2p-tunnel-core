@@ -158,14 +158,6 @@ impl RouteTable {
         out
     }
 
-    pub fn touch(&self, dest_ip: &Ipv4Addr) {
-        if let Some(mut entries) = self.routes.get_mut(dest_ip) {
-            if let Some(first) = entries.first_mut() {
-                first.last_active = Instant::now();
-            }
-        }
-    }
-
     pub fn remove_peer(&self, dest_ip: &Ipv4Addr) {
         self.routes.remove(dest_ip);
     }
